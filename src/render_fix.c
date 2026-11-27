@@ -37,8 +37,9 @@ enum {
     REGISTER_SLOTS = 8192,
     VERTEX_STREAMS = 4,
     COMMAND_BUFFERS = 16,
-    CUTOUT_DRAWS = 128,
+    HUNTER_DRAWS = 128,
     EXPOSURE_PROGRAMS = 128,
+    SHADOW_PROGRAMS = 128,
     SHADER_BYTES = 0x300,
     STOCK_CONSTANT_OFFSET = 0x200,
     CORRECTED_CONSTANT_OFFSET = 0x800,
@@ -48,18 +49,28 @@ enum {
     MATERIAL_BYTES = 256,
     UNIFORM_BYTES = 768,
     MATERIAL_CONSTANT = 0x23823D1B,
+    MRL_FLAT_ALPHA_BLEND = 0xD3B1D18E,
     MRL_TEXTURE = 0x241F5DEB,
     MRL_ALBEDO = 0xCD06F371,
     MRL_TRANSPARENCY = 0x171DD572,
     ALPHA_FROM_ALBEDO = 0x8E54A573,
     PLAYER_ALBEDO = 1,
     PLAYER_CUTOUT = 2,
+    PLAYER_FLAT_BLEND = 4,
+    PALICO_ALBEDO = 8,
     DEPTH_EQUAL = 3,
     DEPTH_LEQUAL = 4,
+    CULL_BACK = 2,
     POST_GRADE = 1,
     POST_QUAD = 2,
     POST_BLOOM = 3,
     POST_BLOOM_EXTRACT = 4,
+    ALPHA_DEPTH = 5,
+    FLAT_BLEND_COLOR = 6,
+    FLAT_BLEND_SHADOW_COLOR = 7,
+    BLEND_ONE = 2,
+    BLEND_SRC_ALPHA = 5,
+    BLEND_ONE_MINUS_SRC_ALPHA = 6,
 };
 
 typedef struct {
@@ -73,21 +84,33 @@ typedef struct {
     unsigned program_stages;
     uint32_t position_format, color_format, next_format;
     unsigned stride[VERTEX_STREAMS];
-    BufferRange vertices[VERTEX_STREAMS], uniforms[4];
-    unsigned color_slot;
+    BufferRange vertices[VERTEX_STREAMS], uniforms[5];
+    unsigned color_slot, secondary_color_slot;
+    uint64_t color_handle;
     unsigned width, height;
     uintptr_t color_target, depth_target, depth_view;
     uint8_t depth[8];
+    uint8_t polygon[4], polygon_bound, blend_state[8];
     uint8_t color_targets, channel_mask, color_blend, blend_source, blend_destination, blend_add;
 } RenderState;
 
 typedef struct {
     uint64_t indices;
     const uint8_t *vertices;
+    int mode, type, count, base_vertex;
+} DrawGeometry;
+
+typedef struct {
+    DrawGeometry geometry;
+    uint64_t albedo;
     uintptr_t depth_target, depth_view;
     unsigned width, height;
-    int mode, type, count, base_vertex;
 } CutoutDraw;
+
+typedef struct {
+    DrawGeometry geometry;
+    unsigned color_slot;
+} HunterDraw;
 
 typedef struct {
     float x, y;
@@ -97,7 +120,7 @@ typedef struct {
 static uintptr_t main_text;
 static LoadMaterial game_load_material;
 static Recording game_begin;
-static State game_blend, game_channels, game_color, game_depth;
+static State game_blend, game_channels, game_color, game_depth, game_polygon;
 static VertexFormat game_attrib, game_stream;
 static VertexBuffer game_vertex;
 static VertexBuffers game_vertices;
@@ -116,8 +139,9 @@ static BindProgram game_bind_program;
 
 static RenderState states[COMMAND_BUFFERS];
 static RenderState *last_state;
-static CutoutDraw cutouts[CUTOUT_DRAWS];
-static unsigned cutout_count;
+static CutoutDraw cutouts[2][HUNTER_DRAWS];
+static HunterDraw hunter_draws[2][HUNTER_DRAWS];
+static unsigned cutout_count[2], hunter_draw_count[2], draw_frame, draw_scene;
 static volatile uint8_t player_texture[REGISTER_SLOTS];
 typedef struct {
     float gain[4], offset[4];
@@ -149,6 +173,16 @@ static uint8_t exposure_programs[EXPOSURE_PROGRAMS][192] __attribute__((aligned(
 static unsigned program_count;
 static struct { uintptr_t program; unsigned effect; } effect_programs[EFFECT_PROGRAMS];
 static unsigned effect_count;
+static struct { uintptr_t solid, alpha; } shadow_programs[SHADOW_PROGRAMS];
+static unsigned shadow_program_count;
+static uint8_t logged_alpha_shadow, logged_two_sided, logged_flat_blend;
+
+// Fragment constants for the stock alpha shadow shader: a texture cutoff,
+// an alpha scale of one and no additional material rejection.
+static const float shadow_alpha_params[8] __attribute__((aligned(256))) =
+    {0.5f, 0, 0, 0, 1.0f};
+static const float shadow_no_reject[4] __attribute__((aligned(256))) = {0};
+static const float shadow_alpha_scale[4] __attribute__((aligned(256))) = {0, 0, 0, 1.0f};
 
 static uint64_t hash_code(const void *source, unsigned size)
 {
@@ -180,12 +214,21 @@ static int stock_base_color(const uint32_t *shader)
     return hash_code(code, SHADER_BYTES) == UINT64_C(0x96F18A048B1BCADB);
 }
 
-static unsigned post_effect(const uint32_t *shader)
+static unsigned shader_effect(const uint32_t *shader)
 {
     if (!shader || !shader[22] || !shader[27] || ((const uint32_t *)(uintptr_t)shader[27])[6] < 256)
         return 0;
     const uint64_t *code = (const uint64_t *)(uintptr_t)shader[22];
+    const uint32_t *wrapper = (const uint32_t *)(uintptr_t)shader[27];
+    // This unlit color program uses the atlas at t0 and outputs straight alpha.
+    if (wrapper[6] == 512 && hash_code(code, 512) == UINT64_C(0x6D4C3C10BCCEDEF4))
+        return FLAT_BLEND_COLOR;
+    // The corresponding quest color variant has its albedo at t1.
+    if (wrapper[6] == 1536 && hash_code(code, 1536) == UINT64_C(0xE6B554E5C0F46920))
+        return FLAT_BLEND_SHADOW_COLOR;
     switch (code[0x88 / 8]) {
+    case UINT64_C(0x5C9807800FF70001):
+        return hash_code(code, 256) == UINT64_C(0x5488FE13A76118A6) ? ALPHA_DEPTH : 0;
     case UINT64_C(0xE003FF87CFF7FF08):
         return hash_code(code, 256) == UINT64_C(0x71E46E9128AC565F) ? POST_GRADE : 0;
     case UINT64_C(0xE003FF87CFF7FF04):
@@ -314,6 +357,51 @@ static void build_exposure_code(const uint32_t *fragment)
 #undef EMIT
 }
 
+static uint64_t caster_vertex_hash(const uint32_t *pair, uint64_t first_instruction, uint64_t signature)
+{
+    const uint32_t *vertex = (const uint32_t *)(uintptr_t)pair[8];
+    const uint32_t *fragment = (const uint32_t *)(uintptr_t)pair[9];
+    const uint32_t *program = (const uint32_t *)(uintptr_t)pair[14];
+    if (!vertex || !fragment || !program || program[50] != 3 ||
+        !vertex[22] || !vertex[27] || !fragment[22] || !fragment[27])
+        return 0;
+    const uint64_t *code = (const uint64_t *)(uintptr_t)fragment[22];
+    if (((const uint32_t *)(uintptr_t)fragment[27])[6] < 256 ||
+        code[0x88 / 8] != first_instruction || hash_code(code, 256) != signature)
+        return 0;
+    unsigned bytes = ((const uint32_t *)(uintptr_t)vertex[27])[6];
+    return bytes >= 256 && bytes <= 0x10000 ? hash_code((const void *)(uintptr_t)vertex[22], bytes) : 0;
+}
+
+static void prepare_shadow_programs(const uint32_t *table, unsigned count, unsigned stride)
+{
+    struct { uint64_t hash; uintptr_t program; } alpha[SHADOW_PROGRAMS];
+    unsigned alpha_count = 0;
+    const uint32_t *pair = table;
+    for (unsigned i = 0; i < count && alpha_count < SHADOW_PROGRAMS; i++, pair += stride) {
+        uint64_t hash = caster_vertex_hash(pair, UINT64_C(0xE003FF87CFF7FF01), UINT64_C(0xBDA8B088FE1BD870));
+        if (hash) {
+            alpha[alpha_count].hash = hash;
+            alpha[alpha_count++].program = pair[14] + 8;
+        }
+    }
+    // An identical vertex program preserves skinning, UVs and light projection.
+    pair = table;
+    for (unsigned i = 0; i < count && shadow_program_count < SHADOW_PROGRAMS; i++, pair += stride) {
+        uint64_t hash = caster_vertex_hash(pair, UINT64_C(0x5C9807800FF70000), UINT64_C(0x969F1592D43F5994));
+        if (!hash)
+            continue;
+        for (unsigned j = 0; j < alpha_count; j++) {
+            if (hash == alpha[j].hash) {
+                shadow_programs[shadow_program_count].solid = pair[14] + 8;
+                shadow_programs[shadow_program_count++].alpha = alpha[j].program;
+                break;
+            }
+        }
+    }
+    forge_log_trace("[Character Render Fix] Matched %u alpha shadow caster programs", shadow_program_count);
+}
+
 static void prepare_exposure_programs(void)
 {
     enum { PROGRAM_TABLE_WORD = 4106, PAIR_WORDS = 18, SPK_HEADER_SIZE = 44 };
@@ -333,13 +421,14 @@ static void prepare_exposure_programs(void)
     if (!count || count > 16384 || package[35] < SPK_HEADER_SIZE + (PROGRAM_TABLE_WORD + count * PAIR_WORDS) * 4)
         return;
     const uint32_t *pair = (const uint32_t *)(uintptr_t)package[36] + PROGRAM_TABLE_WORD;
+    prepare_shadow_programs(pair, count, PAIR_WORDS);
     for (unsigned i = 0; i < count; i++, pair += PAIR_WORDS) {
         const uint32_t *vertex = (const uint32_t *)(uintptr_t)pair[8];
         const uint32_t *fragment = (const uint32_t *)(uintptr_t)pair[9];
         const uint32_t *original = (const uint32_t *)(uintptr_t)pair[14];
         if (!vertex || !original || original[50] != 3)
             continue;
-        unsigned effect = post_effect(fragment);
+        unsigned effect = shader_effect(fragment);
         if (effect && effect_count < EFFECT_PROGRAMS) {
             effect_programs[effect_count].program = (uintptr_t)(original + 2);
             effect_programs[effect_count++].effect = effect;
@@ -401,6 +490,8 @@ static void blend_state(uintptr_t command, const uint8_t *state)
 {
     RenderState *s = state_for(command);
     if (s && state[0] == 0) {
+        for (unsigned i = 0; i < sizeof(s->blend_state); ++i)
+            s->blend_state[i] = state[i];
         s->blend_source = state[1];
         s->blend_destination = state[2];
         s->blend_add = state[5] == 1 && !state[7];
@@ -441,6 +532,17 @@ static void depth_state(uintptr_t command, const uint8_t *state)
         for (unsigned i = 0; i < sizeof(s->depth); i++)
             s->depth[i] = state[i];
     game_depth(command, state);
+}
+
+static void polygon_state(uintptr_t command, const uint8_t *state)
+{
+    RenderState *s = state_for(command);
+    if (s) {
+        for (unsigned i = 0; i < sizeof(s->polygon); i++)
+            s->polygon[i] = state[i];
+        s->polygon_bound = 1;
+    }
+    game_polygon(command, state);
 }
 
 static void render_targets(uintptr_t command, int count, const uint32_t *colors,
@@ -513,8 +615,15 @@ static void viewport(uintptr_t command, int x, int y, int width, int height)
 static void bind_texture(uintptr_t command, int stage, int index, uint64_t handle)
 {
     RenderState *s = state_for(command);
-    if (s && stage == 1 && index == 0)
-        s->color_slot = (uint32_t)handle & 0xFFFFF;
+    if (s && stage == 1) {
+        unsigned slot = (uint32_t)handle & 0xFFFFF;
+        if (index == 0) {
+            s->color_slot = slot;
+            s->color_handle = handle;
+        } else if (index == 1) {
+            s->secondary_color_slot = slot;
+        }
+    }
     game_texture(command, stage, index, handle);
 }
 
@@ -535,26 +644,35 @@ static void register_image(uintptr_t pool, unsigned index, uintptr_t texture, ui
 static void bind_uniform(uintptr_t command, int stage, int index, uint64_t address, unsigned size)
 {
     RenderState *s = state_for(command);
-    if (s && stage == 1 && index >= 0 && index < 4)
+    if (s && stage == 1 && index >= 0 && index < (int)(sizeof(s->uniforms) / sizeof(s->uniforms[0])))
         s->uniforms[index] = range_from(address, size);
     game_uniform(command, stage, index, address, size);
 }
 
-static int owner_texture_path(const char *path)
+static int path_prefix(const char *path, const char *prefix)
 {
-    static const char prefix[] = "player\\mod\\";
-    for (unsigned i = 0; i < sizeof(prefix) - 1; i++)
-        if (path[i] != prefix[i])
-            return 0;
-    // Custom armor atlas paths player\mod\f\pl001\f_body001_BM and male equivalent.
-    if ((path[11] != 'f' && path[11] != 'm') || path[12] != '\\' ||
-        path[13] != 'p' || path[14] != 'l' || path[18] != '\\' ||
-        path[19] != path[11] || path[20] != '_')
-        return 0;
-    for (unsigned i = 15; i <= 17; i++)
-        if (path[i] < '0' || path[i] > '9')
+    while (*prefix)
+        if (*path++ != *prefix++)
             return 0;
     return 1;
+}
+
+static int armor_slot_path(const char *slot, char owner)
+{
+    for (unsigned i = 0; i < 3; ++i)
+        if (slot[i] < '0' || slot[i] > '9')
+            return 0;
+    return slot[3] == '\\' && slot[4] == owner && slot[5] == '_';
+}
+
+static unsigned owner_texture_path(const char *path)
+{
+    if (path_prefix(path, "otomo\\mod\\ot"))
+        return armor_slot_path(path + 12, 'o') ? PALICO_ALBEDO : 0;
+    if (!path_prefix(path, "player\\mod\\") || (path[11] != 'f' && path[11] != 'm') ||
+        !path_prefix(path + 12, "\\pl"))
+        return 0;
+    return armor_slot_path(path + 15, path[11]) ? PLAYER_ALBEDO : 0;
 }
 
 static void register_player_materials(const uint32_t *mrl)
@@ -574,8 +692,8 @@ static void register_player_materials(const uint32_t *mrl)
             material[13] < 0x1C + mrl[3] * 76 + mrl[2] * 60 || material[13] > 0x100000)
             continue;
         const uint32_t *param = (const uint32_t *)(raw + material[13]);
-        unsigned flags = PLAYER_ALBEDO;
-        for (unsigned p = 0; p < n; p++) {
+        unsigned flags = material[3] == MRL_FLAT_ALPHA_BLEND ? PLAYER_FLAT_BLEND : 0;
+        for (unsigned p = 0; p < n && !flags; p++) {
             if (param[p * 3 + 2] == MRL_TRANSPARENCY && param[p * 3 + 1] == ALPHA_FROM_ALBEDO)
                 flags |= PLAYER_CUTOUT;
         }
@@ -585,15 +703,19 @@ static void register_player_materials(const uint32_t *mrl)
                 continue;
             const uint32_t *slot = (const uint32_t *)(textures + (reference - 1) * 76);
             const char *path = (const char *)(slot + 3);
-            if (slot[0] != MRL_TEXTURE || !owner_texture_path(path) || !slot[1])
+            unsigned owner = owner_texture_path(path);
+            if (slot[0] != MRL_TEXTURE || !owner || !slot[1])
                 continue;
             const uint32_t *texture = (const uint32_t *)(uintptr_t)slot[1];
             const uint32_t *native = (const uint32_t *)(uintptr_t)texture[52];
             if (native && native[13] > 0 && native[13] < REGISTER_SLOTS) {
-                player_texture[native[13]] |= flags;
-                if (!logged_material) {
-                    forge_log_trace("[Character Render Fix] Eligible hunter albedo %s (flags %u)", path, flags);
-                    logged_material = 1;
+                unsigned tags = owner | (owner == PLAYER_ALBEDO ? flags : 0);
+                player_texture[native[13]] |= tags;
+                unsigned new_tags = tags & ~logged_material;
+                if (new_tags) {
+                    logged_material |= new_tags;
+                    forge_log_trace("[Character Render Fix] Eligible %s albedo %s (flags %u)",
+                        owner == PALICO_ALBEDO ? "Palico" : "hunter", path, tags);
                 }
             }
         }
@@ -716,17 +838,19 @@ static int observe_gradient(const RenderState *s, int first, int fallback)
     return 1;
 }
 
+static unsigned program_effect(uintptr_t program)
+{
+    for (unsigned i = 0; i < effect_count; i++)
+        if (effect_programs[i].program == program)
+            return effect_programs[i].effect;
+    return 0;
+}
+
 static void arrays(uintptr_t command, int mode, int first, int count)
 {
     RenderState *s = state_for(command);
     if (s && mode == 5 && count == 4 && s->color_target && !s->depth[0] && s->width && s->height) {
-        unsigned effect = 0;
-        for (unsigned i = 0; i < effect_count; i++) {
-            if (effect_programs[i].program == s->program) {
-                effect = effect_programs[i].effect;
-                break;
-            }
-        }
+        unsigned effect = program_effect(s->program);
         if (effect == POST_BLOOM_EXTRACT && !s->color_blend && s->uniforms[1].size >= 16) {
             float threshold = ((const float *)s->uniforms[1].data)[3];
             if (threshold >= 0.0f && threshold <= 1.0f)
@@ -750,15 +874,34 @@ static void arrays(uintptr_t command, int mode, int first, int count)
     game_arrays(command, mode, first, count);
 }
 
+static unsigned flags_for_slot(unsigned slot)
+{
+    return slot && slot < REGISTER_SLOTS ? player_texture[slot] : 0;
+}
+
 static unsigned texture_flags(const RenderState *s)
 {
-    return s->color_slot && s->color_slot < REGISTER_SLOTS ? player_texture[s->color_slot] : 0;
+    return flags_for_slot(s->color_slot);
+}
+
+static unsigned exposure_index(uintptr_t program)
+{
+    unsigned i = 0;
+    while (i < program_count && original_programs[i] != program)
+        i++;
+    return i;
+}
+
+static int is_alpha_depth(const RenderState *s)
+{
+    return !s->color_targets && s->depth[1] && s->width && s->height &&
+        (texture_flags(s) & PLAYER_CUTOUT) && program_effect(s->program) == ALPHA_DEPTH;
 }
 
 static BufferRange bind_exposure(uintptr_t command, const RenderState *s)
 {
     if (!s || !program_count || !has_correction || scene_id() != active_scene ||
-        !s->depth[0] || s->height < 180 || s->width < 320 || !(texture_flags(s) & PLAYER_ALBEDO))
+        !s->depth[0] || s->height < 180 || s->width < 320 || !(texture_flags(s) & (PLAYER_ALBEDO | PALICO_ALBEDO)))
         return (BufferRange){0, 0};
     BufferRange scene = s->uniforms[0], material = s->uniforms[1];
     if (scene.size < 16 || material.size < 64 || material.size > MATERIAL_BYTES)
@@ -771,9 +914,7 @@ static BufferRange bind_exposure(uintptr_t command, const RenderState *s)
         c[15] != 0x3F800000)
         return (BufferRange){0, 0};
 
-    unsigned program = 0;
-    while (program < program_count && original_programs[program] != s->program)
-        program++;
+    unsigned program = exposure_index(s->program);
     if (program == program_count)
         return (BufferRange){0, 0};
     game_bind_program(command, (uintptr_t)exposure_programs[program], s->program_stages);
@@ -786,9 +927,11 @@ static BufferRange bind_exposure(uintptr_t command, const RenderState *s)
         copy[16 + i] = words[i];
     ((float *)copy)[16] = 1.0f / (float)s->height;
     game_uniform(command, 1, 1, (uintptr_t)copy, UNIFORM_BYTES);
-    if (!logged_draw) {
-        logged_draw = 1;
-        forge_log_trace("[Character Render Fix] Applied the scene curve to a hunter draw");
+    unsigned owner = texture_flags(s) & (PLAYER_ALBEDO | PALICO_ALBEDO);
+    if (!(logged_draw & owner)) {
+        logged_draw |= owner;
+        forge_log_trace("[Character Render Fix] Applied the scene curve to a %s draw",
+                        owner == PALICO_ALBEDO ? "Palico" : "hunter");
     }
     return material;
 }
@@ -801,28 +944,35 @@ static void restore_exposure(const RenderState *s, BufferRange original)
     }
 }
 
+static int same_geometry(const DrawGeometry *draw, const RenderState *s,
+                         int mode, int type, int count, uint64_t address, int base_vertex)
+{
+    return draw->indices == address && draw->vertices == s->vertices[0].data &&
+        draw->mode == mode && draw->type == type && draw->count == count && draw->base_vertex == base_vertex;
+}
+
 static int bind_cutout(const RenderState *s, int mode, int type, int count, uint64_t address, int base_vertex)
 {
     if (!s || !s->depth_target || !s->depth[0] || !s->depth[1] || s->depth[2] != DEPTH_LEQUAL ||
         s->depth[3] || !s->width || !s->height || !s->vertices[0].data)
         return 0;
 
-    if (!s->color_targets && (texture_flags(s) & PLAYER_CUTOUT)) {
+    if (is_alpha_depth(s)) {
         // The camera's depth prepass samples albedo alpha. Keep the geometry
         // and target needed to identify its later screen-space shadow draw.
-        if (cutout_count < CUTOUT_DRAWS) {
-            cutouts[cutout_count++] = (CutoutDraw){address, s->vertices[0].data, s->depth_target,
-                s->depth_view, s->width, s->height, mode, type, count, base_vertex};
+        if (cutout_count[draw_frame] < HUNTER_DRAWS) {
+            cutouts[draw_frame][cutout_count[draw_frame]++] = (CutoutDraw){
+                {address, s->vertices[0].data, mode, type, count, base_vertex},
+                s->color_handle, s->depth_target, s->depth_view, s->width, s->height};
         }
         return 0;
     }
     if (s->color_targets != 1 || s->channel_mask != 4 || s->color_blend)
         return 0;
 
-    for (unsigned i = 0; i < cutout_count; i++) {
-        const CutoutDraw *draw = &cutouts[i];
-        if (draw->indices != address || draw->vertices != s->vertices[0].data || draw->mode != mode ||
-            draw->type != type || draw->count != count || draw->base_vertex != base_vertex ||
+    for (unsigned i = 0; i < cutout_count[draw_frame]; i++) {
+        const CutoutDraw *draw = &cutouts[draw_frame][i];
+        if (!same_geometry(&draw->geometry, s, mode, type, count, address, base_vertex) ||
             draw->depth_target != s->depth_target || draw->depth_view != s->depth_view ||
             draw->width != s->width || draw->height != s->height)
             continue;
@@ -844,13 +994,141 @@ static int bind_cutout(const RenderState *s, int mode, int type, int count, uint
     return 0;
 }
 
+static int bind_alpha_shadow(const RenderState *s, int mode, int type, int count,
+                             uint64_t address, int base_vertex)
+{
+    unsigned previous = draw_frame ^ 1;
+    if (!s || s->color_targets || !s->depth_target || !s->depth[0] || !s->depth[1] ||
+        !cutout_count[previous] || draw_scene != scene_id())
+        return 0;
+    uintptr_t program = 0;
+    for (unsigned i = 0; i < shadow_program_count; i++) {
+        if (shadow_programs[i].solid == s->program) {
+            program = shadow_programs[i].alpha;
+            break;
+        }
+    }
+    if (!program)
+        return 0;
+
+    for (unsigned i = 0; i < cutout_count[previous]; i++) {
+        const CutoutDraw *draw = &cutouts[previous][i];
+        unsigned slot = (uint32_t)draw->albedo & 0xFFFFF;
+        if (!same_geometry(&draw->geometry, s, mode, type, count, address, base_vertex) ||
+            draw->depth_target == s->depth_target || slot >= REGISTER_SLOTS ||
+            !(player_texture[slot] & PLAYER_CUTOUT))
+            continue;
+        game_bind_program(s->command, program, s->program_stages);
+        game_texture(s->command, 1, 0, draw->albedo);
+        game_uniform(s->command, 1, 1, (uintptr_t)shadow_alpha_params, sizeof(shadow_alpha_params));
+        game_uniform(s->command, 1, 2, (uintptr_t)shadow_no_reject, sizeof(shadow_no_reject));
+        game_uniform(s->command, 1, 4, (uintptr_t)shadow_alpha_scale, sizeof(shadow_alpha_scale));
+        if (!logged_alpha_shadow) {
+            logged_alpha_shadow = 1;
+            forge_log_trace("[Character Render Fix] Applied albedo alpha to a shadow caster (%d indices)", count);
+        }
+        return 1;
+    }
+    return 0;
+}
+
+static void restore_alpha_shadow(const RenderState *s)
+{
+    const int bindings[] = {1, 2, 4};
+    for (unsigned i = 0; i < sizeof(bindings) / sizeof(bindings[0]); i++) {
+        int binding = bindings[i];
+        BufferRange saved = s->uniforms[binding];
+        game_uniform(s->command, 1, binding, (uintptr_t)saved.data, saved.size);
+    }
+    game_texture(s->command, 1, 0, s->color_handle);
+    game_bind_program(s->command, s->program, s->program_stages);
+}
+
+static int is_hunter_draw(const RenderState *s, int mode, int type, int count,
+                          uint64_t address, int base_vertex)
+{
+    if (!s || !s->depth[0] || !s->vertices[0].data)
+        return 0;
+    if (s->color_targets == 1 && s->channel_mask == 15 && (texture_flags(s) & PLAYER_ALBEDO) &&
+        exposure_index(s->program) < program_count) {
+        if (hunter_draw_count[draw_frame] < HUNTER_DRAWS)
+            hunter_draws[draw_frame][hunter_draw_count[draw_frame]++] = (HunterDraw){
+                {address, s->vertices[0].data, mode, type, count, base_vertex}, s->color_slot};
+        return 1;
+    }
+
+    // Opaque depth and shadow passes can have no albedo bound. Match the
+    // exact geometry seen in the previous color pass within this scene.
+    unsigned previous = draw_frame ^ 1;
+    if (!s->depth_target || s->depth[3] || !hunter_draw_count[previous] ||
+        (s->color_targets && (s->color_targets != 1 || s->channel_mask != 4 || s->color_blend)) ||
+        draw_scene != scene_id())
+        return 0;
+    for (unsigned i = 0; i < hunter_draw_count[previous]; i++) {
+        const HunterDraw *draw = &hunter_draws[previous][i];
+        if ((player_texture[draw->color_slot] & PLAYER_ALBEDO) &&
+            same_geometry(&draw->geometry, s, mode, type, count, address, base_vertex))
+            return 1;
+    }
+    return 0;
+}
+
+static int bind_two_sided(const RenderState *s, int eligible, int count)
+{
+    if (!eligible || !s->polygon_bound || s->polygon[0] != CULL_BACK || !s->depth[0])
+        return 0;
+    uint8_t polygon[4] = {0, s->polygon[1], s->polygon[2], s->polygon[3]};
+    game_polygon(s->command, polygon);
+    if (!logged_two_sided) {
+        logged_two_sided = 1;
+        forge_log_trace("[Character Render Fix] Disabled back-face culling for a hunter draw (%d indices)", count);
+    }
+    return 1;
+}
+
+static int bind_flat_blend(const RenderState *s)
+{
+    if (!s || s->color_targets != 1 || !s->depth[0] || !s->color_blend || !s->blend_add ||
+        s->blend_source != BLEND_SRC_ALPHA || s->blend_destination != BLEND_ONE)
+        return 0;
+    unsigned primary = texture_flags(s), secondary = flags_for_slot(s->secondary_color_slot);
+    if (!((primary | secondary) & PLAYER_FLAT_BLEND))
+        return 0;
+    unsigned effect = program_effect(s->program);
+    if (!((effect == FLAT_BLEND_COLOR && (primary & PLAYER_FLAT_BLEND)) ||
+          (effect == FLAT_BLEND_SHADOW_COLOR && (secondary & PLAYER_FLAT_BLEND))))
+        return 0;
+    uint8_t state[8];
+    for (unsigned i = 0; i < sizeof(state); ++i)
+        state[i] = s->blend_state[i];
+    // Alpha stays in the original shader. Replace the additive RGB compositing.
+    state[2] = BLEND_ONE_MINUS_SRC_ALPHA;
+    game_blend(s->command, state);
+    unsigned variant = effect == FLAT_BLEND_COLOR ? 1 : 2;
+    if (!(logged_flat_blend & variant)) {
+        logged_flat_blend |= variant;
+        forge_log_trace("[Character Render Fix] Corrected flat translucent color blending (t%u)", variant - 1);
+    }
+    return 1;
+}
+
 static void elements(uintptr_t command, int mode, int type, int count, uint64_t address)
 {
     const RenderState *s = state_for(command);
     int cutout = bind_cutout(s, mode, type, count, address, 0);
-    BufferRange original = bind_exposure(command, s);
+    int caster = bind_alpha_shadow(s, mode, type, count, address, 0);
+    BufferRange original = caster ? (BufferRange){0, 0} : bind_exposure(command, s);
+    int hunter = is_hunter_draw(s, mode, type, count, address, 0);
+    int two_sided = bind_two_sided(s, hunter || cutout || caster || (s && is_alpha_depth(s)), count);
+    int blended = bind_flat_blend(s);
     game_elements(command, mode, type, count, address);
+    if (blended)
+        game_blend(command, s->blend_state);
     restore_exposure(s, original);
+    if (caster)
+        restore_alpha_shadow(s);
+    if (two_sided)
+        game_polygon(command, s->polygon);
     if (cutout)
         game_depth(command, s->depth);
 }
@@ -859,9 +1137,19 @@ static void elements_base(uintptr_t command, int mode, int type, int count, uint
 {
     const RenderState *s = state_for(command);
     int cutout = bind_cutout(s, mode, type, count, address, base_vertex);
-    BufferRange original = bind_exposure(command, s);
+    int caster = bind_alpha_shadow(s, mode, type, count, address, base_vertex);
+    BufferRange original = caster ? (BufferRange){0, 0} : bind_exposure(command, s);
+    int hunter = is_hunter_draw(s, mode, type, count, address, base_vertex);
+    int two_sided = bind_two_sided(s, hunter || cutout || caster || (s && is_alpha_depth(s)), count);
+    int blended = bind_flat_blend(s);
     game_elements_base(command, mode, type, count, address, base_vertex);
+    if (blended)
+        game_blend(command, s->blend_state);
     restore_exposure(s, original);
+    if (caster)
+        restore_alpha_shadow(s);
+    if (two_sided)
+        game_polygon(command, s->polygon);
     if (cutout)
         game_depth(command, s->depth);
 }
@@ -917,7 +1205,10 @@ static void present(uintptr_t queue, uintptr_t window, int texture_index)
     bloom_threshold = -1.0f;
     fallback_layers = 0;
     reset_post_rows();
-    cutout_count = 0;
+    draw_scene = scene;
+    draw_frame ^= 1;
+    cutout_count[draw_frame] = 0;
+    hunter_draw_count[draw_frame] = 0;
     game_present(queue, window, texture_index);
 }
 
@@ -941,6 +1232,7 @@ void forge_onLoad(ForgeInfo *info)
     X(0x191FC58, game_blend, blend_state) \
     X(0x191FC5C, game_channels, channel_state) \
     X(0x191FC60, game_color, color_state) \
+    X(0x191FC68, game_polygon, polygon_state) \
     X(0x191FC6C, game_depth, depth_state) \
     X(0x191FC70, game_attrib, attrib) \
     X(0x191FC74, game_stream, stream) \
@@ -984,3 +1276,5 @@ void forge_onInit(void)
 #undef INSTALL
     forge_log_trace("[Character Render Fix] Material and scene hooks installed");
 }
+
+

@@ -1,23 +1,26 @@
 # MHGU-Character-Render-Fix
 
-适用于 MHGU Recomp 的自定义猎人模型渲染补丁。
+MHGU 人物渲染修复 v1.6，适用于使用 Forge 的 MHGU Recomp 和 Relink。
 
 ## 功能
 
-- 修复自定义猎人模型的 Alpha 透明贴图在任务中出现黑底的问题。
-- 根据场景的色彩分级、混合渐变和泛光参数，自适应补偿纯 Base Color 材质的亮度，减轻过曝和偏色。v1.3 提亮了普通光照下的中间调，并保留高光纹理。
-- 保留自定义猎人模型的地面投影。亮度补偿仅作用于匹配的纯 Base Color 材质。
+- 修复匹配的自定义猎人模型 Alpha 贴图在任务中出现黑底的问题，并让裁切材质按贴图轮廓投影。
+- 根据场景参数补偿自定义猎人和随从猫的平光 Base Color 材质，减轻过曝和偏色。
+- 工坊「半透明·平光」在村庄和任务使用兼容的 Alpha 混合，保留贴图透明度。
+- 对匹配的猎人平光不透明和 Alpha 裁切材质启用双面绘制，并同步深度与阴影。
 
 ## 安装
 
-1. 关闭游戏。从 [GitHub Releases](https://github.com/Daozaa/MHGU-Character-Render-Fix/releases/latest) 下载 `MHGU_CharacterRenderFix_v1.3.zip`。
+1. 关闭游戏。从 [GitHub Releases](https://github.com/Daozaa/MHGU-Character-Render-Fix/releases/latest) 下载 `MHGU_CharacterRenderFix_v1.6.zip`。
 2. 将旧版补丁文件夹移出 `mods`，并停用此前单独安装的 Alpha 或亮度补丁。
 3. 将下载包中的整个 `MHGU_CharacterRenderFix` 文件夹解压到游戏的 `mods` 目录。解压后应有 `mods/MHGU_CharacterRenderFix/romfs/nativeNX/plugins/character_render_fix.nro`。
 4. 启动游戏。如果此前停用了这个补丁，在 Mods 菜单启用它，保存后重新启动。
 
-补丁适用于 MHGU Recomp 0.17.9 和 MHGU 1.4.0 游戏数据，使用 Recomp 内置的 Forge。安装后自动生效，无需另装 Forge、运行批处理或手动生成着色器。
+补丁随游戏内置 Forge 加载，亮度着色器在启动时准备。游戏数据版本为 MHGU 1.4.0。
 
-Windows 0.17.9 已实测。官方 Android 0.17.9 使用相同的插件加载接口，`mods` 位于 Android 设置指定的游戏文件目录下。Android 实机效果尚未验证。
+- Windows Recomp 0.17.9 已验证村庄和任务 101 的随从猫曝光、Alpha 混合及裁切投影。
+- Windows Relink 0.3.4 已验证 Forge 加载补丁并应用猎人亮度补偿，实测进入村庄和任务。
+- Android Recomp 0.17.9 的 `mods` 位于游戏文件目录下，Android 实机效果待验证。
 
 ## 源码
 
