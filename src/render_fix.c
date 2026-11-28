@@ -50,6 +50,7 @@ enum {
     UNIFORM_BYTES = 768,
     MATERIAL_CONSTANT = 0x23823D1B,
     MRL_FLAT_ALPHA_BLEND = 0xD3B1D18E,
+    MRL_STRAIGHT_ALPHA_BLEND = 0x23BAF188,
     MRL_TEXTURE = 0x241F5DEB,
     MRL_ALBEDO = 0xCD06F371,
     MRL_TRANSPARENCY = 0x171DD572,
@@ -176,6 +177,7 @@ static unsigned effect_count;
 static struct { uintptr_t solid, alpha; } shadow_programs[SHADOW_PROGRAMS];
 static unsigned shadow_program_count;
 static uint8_t logged_alpha_shadow, logged_two_sided, logged_flat_blend;
+static uint8_t logged_translucent_sides;
 
 // Fragment constants for the stock alpha shadow shader: a texture cutoff,
 // an alpha scale of one and no additional material rejection.
@@ -692,7 +694,8 @@ static void register_player_materials(const uint32_t *mrl)
             material[13] < 0x1C + mrl[3] * 76 + mrl[2] * 60 || material[13] > 0x100000)
             continue;
         const uint32_t *param = (const uint32_t *)(raw + material[13]);
-        unsigned flags = material[3] == MRL_FLAT_ALPHA_BLEND ? PLAYER_FLAT_BLEND : 0;
+        unsigned flags = material[3] == MRL_FLAT_ALPHA_BLEND || material[3] == MRL_STRAIGHT_ALPHA_BLEND
+            ? PLAYER_FLAT_BLEND : 0;
         for (unsigned p = 0; p < n && !flags; p++) {
             if (param[p * 3 + 2] == MRL_TRANSPARENCY && param[p * 3 + 1] == ALPHA_FROM_ALBEDO)
                 flags |= PLAYER_CUTOUT;
@@ -1086,17 +1089,37 @@ static int bind_two_sided(const RenderState *s, int eligible, int count)
     return 1;
 }
 
-static int bind_flat_blend(const RenderState *s)
+static unsigned flat_blend_variant(const RenderState *s)
 {
     if (!s || s->color_targets != 1 || !s->depth[0] || !s->color_blend || !s->blend_add ||
-        s->blend_source != BLEND_SRC_ALPHA || s->blend_destination != BLEND_ONE)
+        s->blend_source != BLEND_SRC_ALPHA ||
+        (s->blend_destination != BLEND_ONE && s->blend_destination != BLEND_ONE_MINUS_SRC_ALPHA))
         return 0;
-    unsigned primary = texture_flags(s), secondary = flags_for_slot(s->secondary_color_slot);
-    if (!((primary | secondary) & PLAYER_FLAT_BLEND))
+    if (!((texture_flags(s) | flags_for_slot(s->secondary_color_slot)) & PLAYER_FLAT_BLEND))
         return 0;
     unsigned effect = program_effect(s->program);
-    if (!((effect == FLAT_BLEND_COLOR && (primary & PLAYER_FLAT_BLEND)) ||
-          (effect == FLAT_BLEND_SHADOW_COLOR && (secondary & PLAYER_FLAT_BLEND))))
+    if (effect == FLAT_BLEND_COLOR && (texture_flags(s) & PLAYER_FLAT_BLEND))
+        return 1;
+    if (effect == FLAT_BLEND_SHADOW_COLOR && (flags_for_slot(s->secondary_color_slot) & PLAYER_FLAT_BLEND))
+        return 2;
+    return 0;
+}
+
+static int bind_translucent_sides(const RenderState *s, unsigned variant, int count)
+{
+    if (!bind_two_sided(s, variant != 0, count))
+        return 0;
+    if (!(logged_translucent_sides & variant)) {
+        logged_translucent_sides |= variant;
+        forge_log_trace("[Character Render Fix] Disabled back-face culling for a translucent hunter draw (t%u, %d indices)",
+                        variant - 1, count);
+    }
+    return 1;
+}
+
+static int bind_flat_blend(const RenderState *s, unsigned variant)
+{
+    if (!variant || s->blend_destination != BLEND_ONE)
         return 0;
     uint8_t state[8];
     for (unsigned i = 0; i < sizeof(state); ++i)
@@ -1104,7 +1127,6 @@ static int bind_flat_blend(const RenderState *s)
     // Alpha stays in the original shader. Replace the additive RGB compositing.
     state[2] = BLEND_ONE_MINUS_SRC_ALPHA;
     game_blend(s->command, state);
-    unsigned variant = effect == FLAT_BLEND_COLOR ? 1 : 2;
     if (!(logged_flat_blend & variant)) {
         logged_flat_blend |= variant;
         forge_log_trace("[Character Render Fix] Corrected flat translucent color blending (t%u)", variant - 1);
@@ -1119,8 +1141,10 @@ static void elements(uintptr_t command, int mode, int type, int count, uint64_t 
     int caster = bind_alpha_shadow(s, mode, type, count, address, 0);
     BufferRange original = caster ? (BufferRange){0, 0} : bind_exposure(command, s);
     int hunter = is_hunter_draw(s, mode, type, count, address, 0);
-    int two_sided = bind_two_sided(s, hunter || cutout || caster || (s && is_alpha_depth(s)), count);
-    int blended = bind_flat_blend(s);
+    unsigned variant = flat_blend_variant(s);
+    int two_sided = variant ? bind_translucent_sides(s, variant, count)
+        : bind_two_sided(s, hunter || cutout || caster || (s && is_alpha_depth(s)), count);
+    int blended = bind_flat_blend(s, variant);
     game_elements(command, mode, type, count, address);
     if (blended)
         game_blend(command, s->blend_state);
@@ -1140,8 +1164,10 @@ static void elements_base(uintptr_t command, int mode, int type, int count, uint
     int caster = bind_alpha_shadow(s, mode, type, count, address, base_vertex);
     BufferRange original = caster ? (BufferRange){0, 0} : bind_exposure(command, s);
     int hunter = is_hunter_draw(s, mode, type, count, address, base_vertex);
-    int two_sided = bind_two_sided(s, hunter || cutout || caster || (s && is_alpha_depth(s)), count);
-    int blended = bind_flat_blend(s);
+    unsigned variant = flat_blend_variant(s);
+    int two_sided = variant ? bind_translucent_sides(s, variant, count)
+        : bind_two_sided(s, hunter || cutout || caster || (s && is_alpha_depth(s)), count);
+    int blended = bind_flat_blend(s, variant);
     game_elements_base(command, mode, type, count, address, base_vertex);
     if (blended)
         game_blend(command, s->blend_state);
@@ -1216,8 +1242,8 @@ void forge_onLoad(ForgeInfo *info)
 {
     static const char name[] = "Character Render Fix";
     info->major = 1;
-    info->minor = 5;
-    info->patch = 1;
+    info->minor = 7;
+    info->patch = 0;
     for (unsigned i = 0; i < sizeof(name); i++)
         info->name[i] = name[i];
 }
