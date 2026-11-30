@@ -897,8 +897,11 @@ static unsigned exposure_index(uintptr_t program)
 
 static int is_alpha_depth(const RenderState *s)
 {
+    // Some flat hunter materials leave the MRL transparency command at its
+    // default but still select this alpha-rejecting camera depth program.
+    // Classify the actual draw so its screen mask follows the same coverage.
     return !s->color_targets && s->depth[1] && s->width && s->height &&
-        (texture_flags(s) & PLAYER_CUTOUT) && program_effect(s->program) == ALPHA_DEPTH;
+        (texture_flags(s) & PLAYER_ALBEDO) && program_effect(s->program) == ALPHA_DEPTH;
 }
 
 static BufferRange bind_exposure(uintptr_t command, const RenderState *s)
@@ -1242,7 +1245,7 @@ void forge_onLoad(ForgeInfo *info)
 {
     static const char name[] = "Character Render Fix";
     info->major = 1;
-    info->minor = 7;
+    info->minor = 8;
     info->patch = 0;
     for (unsigned i = 0; i < sizeof(name); i++)
         info->name[i] = name[i];
@@ -1300,7 +1303,7 @@ void forge_onInit(void)
     *(uintptr_t *)(main_text + offset) = (uintptr_t)(replacement);
     NVN_SLOTS(INSTALL)
 #undef INSTALL
-    forge_log_trace("[Character Render Fix] Material and scene hooks installed");
+    forge_log_trace("[Character Render Fix] Material and scene hooks installed (v1.8)");
 }
 
 
