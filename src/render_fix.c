@@ -69,6 +69,8 @@ enum {
     ALPHA_DEPTH = 5,
     FLAT_BLEND_COLOR = 6,
     FLAT_BLEND_SHADOW_COLOR = 7,
+    FLAT_MATERIAL_BINDING = 6,
+    FLAT_SHADOW_WEIGHT = 56,
     BLEND_ONE = 2,
     BLEND_SRC_ALPHA = 5,
     BLEND_ONE_MINUS_SRC_ALPHA = 6,
@@ -86,6 +88,7 @@ typedef struct {
     uint32_t position_format, color_format, next_format;
     unsigned stride[VERTEX_STREAMS];
     BufferRange vertices[VERTEX_STREAMS], uniforms[5];
+    BufferRange flat_material;
     unsigned color_slot, secondary_color_slot;
     uint64_t color_handle;
     unsigned width, height;
@@ -174,6 +177,8 @@ static uint8_t exposure_programs[EXPOSURE_PROGRAMS][192] __attribute__((aligned(
 static unsigned program_count;
 static struct { uintptr_t program; unsigned effect; } effect_programs[EFFECT_PROGRAMS];
 static unsigned effect_count;
+static unsigned flat_shadow_slot, flat_shadow_width, flat_shadow_height;
+static uintptr_t flat_shadow_depth;
 static struct { uintptr_t solid, alpha; } shadow_programs[SHADOW_PROGRAMS];
 static unsigned shadow_program_count;
 static uint8_t logged_alpha_shadow, logged_two_sided, logged_flat_blend;
@@ -646,6 +651,8 @@ static void register_image(uintptr_t pool, unsigned index, uintptr_t texture, ui
 static void bind_uniform(uintptr_t command, int stage, int index, uint64_t address, unsigned size)
 {
     RenderState *s = state_for(command);
+    if (s && stage == 1 && index == FLAT_MATERIAL_BINDING)
+        s->flat_material = range_from(address, size);
     if (s && stage == 1 && index >= 0 && index < (int)(sizeof(s->uniforms) / sizeof(s->uniforms[0])))
         s->uniforms[index] = range_from(address, size);
     game_uniform(command, stage, index, address, size);
@@ -976,6 +983,20 @@ static int bind_cutout(const RenderState *s, int mode, int type, int count, uint
     if (s->color_targets != 1 || s->channel_mask != 4 || s->color_blend)
         return 0;
 
+    // Remember the full-resolution screen-mask attachment so a replacement
+    // shader selecting it on t0 and the translucent atlas on t1 can share
+    // the stock quest color fix.
+    if (s->color_target && !(s->color_target & 3)) {
+        const uint32_t *native = (const void *)s->color_target;
+        if (native[-1] == s->color_target && native[-4] == 0x25 &&
+            native[-3] && native[-3] < REGISTER_SLOTS) {
+            flat_shadow_slot = native[-3];
+            flat_shadow_width = s->width;
+            flat_shadow_height = s->height;
+            flat_shadow_depth = s->depth_target;
+        }
+    }
+
     for (unsigned i = 0; i < cutout_count[draw_frame]; i++) {
         const CutoutDraw *draw = &cutouts[draw_frame][i];
         if (!same_geometry(&draw->geometry, s, mode, type, count, address, base_vertex) ||
@@ -1103,7 +1124,11 @@ static unsigned flat_blend_variant(const RenderState *s)
     unsigned effect = program_effect(s->program);
     if (effect == FLAT_BLEND_COLOR && (texture_flags(s) & PLAYER_FLAT_BLEND))
         return 1;
-    if (effect == FLAT_BLEND_SHADOW_COLOR && (flags_for_slot(s->secondary_color_slot) & PLAYER_FLAT_BLEND))
+    int replacement = s->program >= 0x03200000 && flat_shadow_slot &&
+        s->color_slot == flat_shadow_slot && s->depth_target == flat_shadow_depth &&
+        s->width == flat_shadow_width && s->height == flat_shadow_height;
+    if ((effect == FLAT_BLEND_SHADOW_COLOR || replacement) &&
+        (flags_for_slot(s->secondary_color_slot) & PLAYER_FLAT_BLEND))
         return 2;
     return 0;
 }
@@ -1137,6 +1162,29 @@ static int bind_flat_blend(const RenderState *s, unsigned variant)
     return 1;
 }
 
+static int bind_flat_shadow_weight(const RenderState *s, unsigned variant)
+{
+    if (variant != 2 || !s->flat_material.data || s->flat_material.size < 4 * (FLAT_SHADOW_WEIGHT + 1) ||
+        s->flat_material.size > UNIFORM_BYTES || (s->flat_material.size & 15))
+        return 0;
+    const uint32_t *original = (const void *)s->flat_material.data;
+    if (!original[FLAT_SHADOW_WEIGHT])
+        return 0;
+    uint32_t *copy = scratch[scratch_index++ & (SCRATCH_COUNT - 1)];
+    for (unsigned i = 0; i < s->flat_material.size / 4; i++)
+        copy[i] = original[i];
+    // The quest fragment subtracts the screen-shadow term before blending.
+    // Zero its weight in CB9 and leave the atlas, RGB scale and alpha intact.
+    copy[FLAT_SHADOW_WEIGHT] = 0;
+    game_uniform(s->command, 1, FLAT_MATERIAL_BINDING, (uintptr_t)copy, s->flat_material.size);
+    static int logged;
+    if (!logged) {
+        logged = 1;
+        forge_log_trace("[Character Render Fix] Removed quest shadow subtraction from flat translucent color");
+    }
+    return 1;
+}
+
 static void elements(uintptr_t command, int mode, int type, int count, uint64_t address)
 {
     const RenderState *s = state_for(command);
@@ -1148,7 +1196,10 @@ static void elements(uintptr_t command, int mode, int type, int count, uint64_t 
     int two_sided = variant ? bind_translucent_sides(s, variant, count)
         : bind_two_sided(s, hunter || cutout || caster || (s && is_alpha_depth(s)), count);
     int blended = bind_flat_blend(s, variant);
+    int flat_shadow = bind_flat_shadow_weight(s, variant);
     game_elements(command, mode, type, count, address);
+    if (flat_shadow)
+        game_uniform(command, 1, FLAT_MATERIAL_BINDING, (uintptr_t)s->flat_material.data, s->flat_material.size);
     if (blended)
         game_blend(command, s->blend_state);
     restore_exposure(s, original);
@@ -1171,7 +1222,10 @@ static void elements_base(uintptr_t command, int mode, int type, int count, uint
     int two_sided = variant ? bind_translucent_sides(s, variant, count)
         : bind_two_sided(s, hunter || cutout || caster || (s && is_alpha_depth(s)), count);
     int blended = bind_flat_blend(s, variant);
+    int flat_shadow = bind_flat_shadow_weight(s, variant);
     game_elements_base(command, mode, type, count, address, base_vertex);
+    if (flat_shadow)
+        game_uniform(command, 1, FLAT_MATERIAL_BINDING, (uintptr_t)s->flat_material.data, s->flat_material.size);
     if (blended)
         game_blend(command, s->blend_state);
     restore_exposure(s, original);
@@ -1238,6 +1292,7 @@ static void present(uintptr_t queue, uintptr_t window, int texture_index)
     draw_frame ^= 1;
     cutout_count[draw_frame] = 0;
     hunter_draw_count[draw_frame] = 0;
+    flat_shadow_slot = 0;
     game_present(queue, window, texture_index);
 }
 
@@ -1245,7 +1300,7 @@ void forge_onLoad(ForgeInfo *info)
 {
     static const char name[] = "Character Render Fix";
     info->major = 1;
-    info->minor = 8;
+    info->minor = 9;
     info->patch = 0;
     for (unsigned i = 0; i < sizeof(name); i++)
         info->name[i] = name[i];
@@ -1303,7 +1358,7 @@ void forge_onInit(void)
     *(uintptr_t *)(main_text + offset) = (uintptr_t)(replacement);
     NVN_SLOTS(INSTALL)
 #undef INSTALL
-    forge_log_trace("[Character Render Fix] Material and scene hooks installed (v1.8)");
+    forge_log_trace("[Character Render Fix] Material and scene hooks installed (v1.9)");
 }
 
 
