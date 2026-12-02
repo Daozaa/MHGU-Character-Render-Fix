@@ -59,6 +59,8 @@ enum {
     PLAYER_CUTOUT = 2,
     PLAYER_FLAT_BLEND = 4,
     PALICO_ALBEDO = 8,
+    WEAPON_ALBEDO = 16,
+    TWO_SIDED_OWNERS = PLAYER_ALBEDO | WEAPON_ALBEDO,
     DEPTH_EQUAL = 3,
     DEPTH_LEQUAL = 4,
     CULL_BACK = 2,
@@ -451,7 +453,7 @@ static void prepare_exposure_programs(void)
             original_programs[program_count++] = (uintptr_t)(original + 2);
     }
     if (program_count)
-        forge_log_trace("[Character Render Fix] Prepared %u hunter programs and recognized %u scene programs", program_count, effect_count);
+        forge_log_trace("[Character Render Fix] Prepared %u flat material programs and recognized %u scene programs", program_count, effect_count);
     else
         forge_log_trace("[Character Render Fix] No matching Base Color programs in the game shader cache");
 }
@@ -674,8 +676,30 @@ static int armor_slot_path(const char *slot, char owner)
     return slot[3] == '\\' && slot[4] == owner && slot[5] == '_';
 }
 
+// Equipment-local Base Color, e.g. weapon\w00\two003\two003_atlas_BM.
+// The weapon category's common maps and effects are shared with other draws.
+static int weapon_texture_path(const char *path)
+{
+    if (!path_prefix(path, "weapon\\w") || path[8] < '0' || path[8] > '9' ||
+        path[9] < '0' || path[9] > '9' || path[10] != '\\')
+        return 0;
+    unsigned i = 11;
+    while (i < 60 && path[i] >= 'a' && path[i] <= 'z') ++i;
+    if (i == 11 || i > 58) return 0;
+    for (unsigned j = 0; j < 3; ++j, ++i)
+        if (path[i] < '0' || path[i] > '9') return 0;
+    return path[i] == '\\' && path[i + 1] && path[i + 1] != '\\';
+}
+
+static const char *owner_name(unsigned owner)
+{
+    if (owner & WEAPON_ALBEDO) return "weapon";
+    return owner & PALICO_ALBEDO ? "Palico" : "hunter";
+}
+
 static unsigned owner_texture_path(const char *path)
 {
+    if (weapon_texture_path(path)) return WEAPON_ALBEDO;
     if (path_prefix(path, "otomo\\mod\\ot"))
         return armor_slot_path(path + 12, 'o') ? PALICO_ALBEDO : 0;
     if (!path_prefix(path, "player\\mod\\") || (path[11] != 'f' && path[11] != 'm') ||
@@ -719,13 +743,13 @@ static void register_player_materials(const uint32_t *mrl)
             const uint32_t *texture = (const uint32_t *)(uintptr_t)slot[1];
             const uint32_t *native = (const uint32_t *)(uintptr_t)texture[52];
             if (native && native[13] > 0 && native[13] < REGISTER_SLOTS) {
-                unsigned tags = owner | (owner == PLAYER_ALBEDO ? flags : 0);
+                unsigned tags = owner | (owner & TWO_SIDED_OWNERS ? flags : 0);
                 player_texture[native[13]] |= tags;
                 unsigned new_tags = tags & ~logged_material;
                 if (new_tags) {
                     logged_material |= new_tags;
                     forge_log_trace("[Character Render Fix] Eligible %s albedo %s (flags %u)",
-                        owner == PALICO_ALBEDO ? "Palico" : "hunter", path, tags);
+                        owner_name(owner), path, tags);
                 }
             }
         }
@@ -908,13 +932,13 @@ static int is_alpha_depth(const RenderState *s)
     // default but still select this alpha-rejecting camera depth program.
     // Classify the actual draw so its screen mask follows the same coverage.
     return !s->color_targets && s->depth[1] && s->width && s->height &&
-        (texture_flags(s) & PLAYER_ALBEDO) && program_effect(s->program) == ALPHA_DEPTH;
+        (texture_flags(s) & TWO_SIDED_OWNERS) && program_effect(s->program) == ALPHA_DEPTH;
 }
 
 static BufferRange bind_exposure(uintptr_t command, const RenderState *s)
 {
     if (!s || !program_count || !has_correction || scene_id() != active_scene ||
-        !s->depth[0] || s->height < 180 || s->width < 320 || !(texture_flags(s) & (PLAYER_ALBEDO | PALICO_ALBEDO)))
+        !s->depth[0] || s->height < 180 || s->width < 320 || !(texture_flags(s) & (TWO_SIDED_OWNERS | PALICO_ALBEDO)))
         return (BufferRange){0, 0};
     BufferRange scene = s->uniforms[0], material = s->uniforms[1];
     if (scene.size < 16 || material.size < 64 || material.size > MATERIAL_BYTES)
@@ -940,11 +964,11 @@ static BufferRange bind_exposure(uintptr_t command, const RenderState *s)
         copy[16 + i] = words[i];
     ((float *)copy)[16] = 1.0f / (float)s->height;
     game_uniform(command, 1, 1, (uintptr_t)copy, UNIFORM_BYTES);
-    unsigned owner = texture_flags(s) & (PLAYER_ALBEDO | PALICO_ALBEDO);
+    unsigned owner = texture_flags(s) & (TWO_SIDED_OWNERS | PALICO_ALBEDO);
     if (!(logged_draw & owner)) {
         logged_draw |= owner;
         forge_log_trace("[Character Render Fix] Applied the scene curve to a %s draw",
-                        owner == PALICO_ALBEDO ? "Palico" : "hunter");
+                        owner_name(owner));
     }
     return material;
 }
@@ -1076,7 +1100,7 @@ static int is_hunter_draw(const RenderState *s, int mode, int type, int count,
 {
     if (!s || !s->depth[0] || !s->vertices[0].data)
         return 0;
-    if (s->color_targets == 1 && s->channel_mask == 15 && (texture_flags(s) & PLAYER_ALBEDO) &&
+    if (s->color_targets == 1 && s->channel_mask == 15 && (texture_flags(s) & TWO_SIDED_OWNERS) &&
         exposure_index(s->program) < program_count) {
         if (hunter_draw_count[draw_frame] < HUNTER_DRAWS)
             hunter_draws[draw_frame][hunter_draw_count[draw_frame]++] = (HunterDraw){
@@ -1093,7 +1117,7 @@ static int is_hunter_draw(const RenderState *s, int mode, int type, int count,
         return 0;
     for (unsigned i = 0; i < hunter_draw_count[previous]; i++) {
         const HunterDraw *draw = &hunter_draws[previous][i];
-        if ((player_texture[draw->color_slot] & PLAYER_ALBEDO) &&
+        if ((player_texture[draw->color_slot] & TWO_SIDED_OWNERS) &&
             same_geometry(&draw->geometry, s, mode, type, count, address, base_vertex))
             return 1;
     }
@@ -1108,7 +1132,7 @@ static int bind_two_sided(const RenderState *s, int eligible, int count)
     game_polygon(s->command, polygon);
     if (!logged_two_sided) {
         logged_two_sided = 1;
-        forge_log_trace("[Character Render Fix] Disabled back-face culling for a hunter draw (%d indices)", count);
+        forge_log_trace("[Character Render Fix] Disabled back-face culling for an equipment draw (%d indices)", count);
     }
     return 1;
 }
@@ -1139,7 +1163,7 @@ static int bind_translucent_sides(const RenderState *s, unsigned variant, int co
         return 0;
     if (!(logged_translucent_sides & variant)) {
         logged_translucent_sides |= variant;
-        forge_log_trace("[Character Render Fix] Disabled back-face culling for a translucent hunter draw (t%u, %d indices)",
+        forge_log_trace("[Character Render Fix] Disabled back-face culling for a translucent equipment draw (t%u, %d indices)",
                         variant - 1, count);
     }
     return 1;
@@ -1299,8 +1323,8 @@ static void present(uintptr_t queue, uintptr_t window, int texture_index)
 void forge_onLoad(ForgeInfo *info)
 {
     static const char name[] = "Character Render Fix";
-    info->major = 1;
-    info->minor = 9;
+    info->major = 2;
+    info->minor = 0;
     info->patch = 0;
     for (unsigned i = 0; i < sizeof(name); i++)
         info->name[i] = name[i];
@@ -1358,7 +1382,7 @@ void forge_onInit(void)
     *(uintptr_t *)(main_text + offset) = (uintptr_t)(replacement);
     NVN_SLOTS(INSTALL)
 #undef INSTALL
-    forge_log_trace("[Character Render Fix] Material and scene hooks installed (v1.9)");
+    forge_log_trace("[Character Render Fix] Material and scene hooks installed (v1.10)");
 }
 
 
