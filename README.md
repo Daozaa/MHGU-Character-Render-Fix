@@ -28,3 +28,7 @@ MHGU 人物渲染修复 v1.10，使用游戏内置 Forge，目标游戏数据版
 ## 源码
 
 源码位于 [`src/`](src)，也包含在直装 ZIP 中。重新构建需要 Python 和 Zig 0.15.2，在仓库根目录运行 `python src/build.py --zig <zig 路径>`。
+
+## 许可
+
+MIT，见 `LICENSE`。
