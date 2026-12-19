@@ -1,10 +1,16 @@
 # MHGU-Character-Render-Fix
 
-MHGU 人物渲染修复 v1.12，使用游戏内置 Forge，目标游戏数据版本为 MHGU 1.4.0。
+MHGU 人物渲染修复 v2，使用游戏内置 Forge，目标游戏数据版本为 MHGU 1.4.0。
+
+## v2 平光曝光
+
+平光材质的中间调按原色还原，去掉原有的 1.24 倍提亮。根据地图调色、渐变叠层和泛光阈值预留亮部空间，逐渐压缩高光，按相同比例缩放 RGB，保留浅色衣物和饱和色布料的层次。处理对象限于识别到的装备材质，场景曝光设置保持原样。
+
+村庄与任务的兼容半透明平光材质也在混合前补偿颜色，保留原 Alpha。可以单独安装。搭配 Anime Toon v8.15 时，卡通着色由 Anime Toon 完成曝光补偿，原版平光由本补丁处理。外观 ARC 和贴图无需重做。
 
 ## 功能
 
-- v1.12 支持猎人衣橱 1.1 保留的标准猎人和武器材质路径，可与 [Anime Toon v8.11](https://github.com/Daozaa/MHGU-Anime-Toon/releases/tag/v8.11) 同时加载。无需额外安装兼容补丁。
+- 支持猎人衣橱 1.1 保留的标准猎人和武器材质路径，可与 [Anime Toon v8.15](https://github.com/Daozaa/MHGU-Anime-Toon/releases/tag/v8.15) 同时加载。无需额外安装兼容补丁。
 
 - 支持武器模型目录中绑定本地 Base Color 的平光材质。武器可单独使用本补丁获得场景亮度补偿，也可与 Anime Toon 一起使用。
 
@@ -18,9 +24,9 @@ MHGU 人物渲染修复 v1.12，使用游戏内置 Forge，目标游戏数据版
 
 ## 安装
 
-[下载 v1.12](https://github.com/Daozaa/MHGU-Character-Render-Fix/releases/tag/v1.12)，推荐 Windows Recomp 0.22.3。Android 尚未实机验证。
+推荐 Windows Recomp 0.22.3。Android 尚未实机验证。
 
-1. 关闭游戏，准备好 `MHGU_CharacterRenderFix_v1.12.zip`。
+1. 关闭游戏，准备好 `MHGU_CharacterRenderFix_v2.zip`。
 2. 将旧版补丁文件夹移出 `mods`，并停用此前单独安装的 Alpha 或亮度补丁。
 3. 将下载包中的整个 `MHGU_CharacterRenderFix` 文件夹解压到游戏的 `mods` 目录。解压后应有 `mods/MHGU_CharacterRenderFix/romfs/nativeNX/plugins/character_render_fix.nro`。
 4. 启动游戏。如果此前停用了这个补丁，在 Mods 菜单启用它，保存后重新启动。

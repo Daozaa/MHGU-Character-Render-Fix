@@ -42,7 +42,8 @@ enum {
     SHADOW_PROGRAMS = 128,
     SHADER_BYTES = 0x300,
     STOCK_CONSTANT_OFFSET = 0x200,
-    CORRECTED_CONSTANT_OFFSET = 0x800,
+    CORRECTED_CONSTANT_OFFSET = 0xc00,
+    CURVE_BINDING = 7, // CB10 is unused by the three matched stock fragments.
     EFFECT_PROGRAMS = 256,
     LUT_SAMPLES = 16,
     SCRATCH_COUNT = 2048,
@@ -91,7 +92,7 @@ typedef struct {
     uint32_t position_format, color_format, next_format;
     unsigned stride[VERTEX_STREAMS];
     BufferRange vertices[VERTEX_STREAMS], uniforms[5];
-    BufferRange flat_material;
+    BufferRange flat_material, curve_binding;
     unsigned color_slot, secondary_color_slot;
     uint64_t color_handle;
     unsigned width, height;
@@ -156,7 +157,7 @@ typedef struct {
 
 typedef struct {
     float height_inverse, shoulder, shoulder_start, output_limit;
-    float gamma_inverse[3], midtone_gain;
+    float gamma_inverse[3], reserved;
     float grade_inverse[3][4];
     float bloom_start, bloom_compensation, composite_limit;
     float padding;
@@ -172,9 +173,12 @@ static unsigned fallback_layers;
 static unsigned active_scene;
 static float inverse_grade[3][4], inverse_gamma[3], bloom, bloom_threshold = -1.0f;
 static uint8_t has_correction, logged_material, logged_draw, logged_cutout;
-static uint64_t exposure_code[(CORRECTED_CONSTANT_OFFSET + SHADER_BYTES - STOCK_CONSTANT_OFFSET) / 8]
-    __attribute__((aligned(256)));
-static uint32_t exposure_control[0x704 / 4];
+typedef struct {
+    uint64_t code[(CORRECTED_CONSTANT_OFFSET + 1536) / 8] __attribute__((aligned(256)));
+    uint32_t control[0x704 / 4];
+} ExposureShader;
+static ExposureShader exposure_shaders[3];
+static uint8_t exposure_layout[EXPOSURE_PROGRAMS];
 static uintptr_t original_programs[EXPOSURE_PROGRAMS];
 static uint8_t exposure_programs[EXPOSURE_PROGRAMS][192] __attribute__((aligned(16)));
 static unsigned program_count;
@@ -259,28 +263,36 @@ static uint64_t reg_op(uint64_t opcode, unsigned dst, unsigned a, unsigned b)
 
 static uint64_t constant_op(uint64_t opcode, unsigned dst, unsigned a, unsigned offset)
 {
-    return opcode | dst | (a << 8) | ((offset / 4) << 20) | (UINT64_C(4) << 34);
+    return opcode | dst | (a << 8) | ((offset / 4) << 20) | (UINT64_C(10) << 34);
 }
 
-static void build_exposure_code(const uint32_t *fragment)
+static int build_exposure_code(const uint32_t *fragment, unsigned layout)
 {
-    enum { FIRST_EXIT = 17, ZERO = 255, PARAMS = 64 };
+    enum { ZERO = 255, PARAMS = 0 };
+    const unsigned size = layout == 0 ? SHADER_BYTES : layout == 1 ? 512 : 1536;
+    const unsigned first_exit = layout == 0 ? 17 : layout == 1 ? 15 : 93;
+    ExposureShader *shader = &exposure_shaders[layout];
+    uint64_t *exposure_code = shader->code;
+    uint32_t *exposure_control = shader->control;
     const uint64_t *stock = (const uint64_t *)(uintptr_t)fragment[22];
     const uint32_t *control = (const uint32_t *)(uintptr_t)fragment[24];
-    for (unsigned i = 0; i < STOCK_CONSTANT_OFFSET / 8; i++)
+    unsigned end = control[0x700 / 4];
+    if (end > size || end < 8 * (instruction_word(first_exit) + 1) || (end & 7) ||
+        control[0x6fc / 4] > size - end || stock[instruction_word(first_exit)] != UINT64_C(0xE30000000007000F))
+        return 0;
+    for (unsigned i = 0; i < end / 8; i++)
         exposure_code[i] = stock[i];
-    for (unsigned i = 0; i < (SHADER_BYTES - STOCK_CONSTANT_OFFSET) / 8; i++)
-        exposure_code[CORRECTED_CONSTANT_OFFSET / 8 + i] = stock[STOCK_CONSTANT_OFFSET / 8 + i];
-    for (unsigned i = 0; i < sizeof(exposure_control) / sizeof(exposure_control[0]); i++)
+    for (unsigned i = 0; i < (size - end) / 8; i++)
+        exposure_code[CORRECTED_CONSTANT_OFFSET / 8 + i] = stock[end / 8 + i];
+    for (unsigned i = 0; i < sizeof(shader->control) / sizeof(shader->control[0]); i++)
         exposure_control[i] = control[i];
-    exposure_control[0x700 / 4] = CORRECTED_CONSTANT_OFFSET;
 
     const uint64_t multiply = UINT64_C(0x5C68000000070000);
     const uint64_t add = UINT64_C(0x4C58000000070000);
     const uint64_t subtract = UINT64_C(0x5C58200000070000);
     const uint64_t maximum = UINT64_C(0x5C60178000070000);
     const uint64_t multiply_constant = UINT64_C(0x4C68000000070000);
-    unsigned pc = FIRST_EXIT;
+    unsigned pc = first_exit;
 #define EMIT(word) (exposure_code[instruction_word(pc++)] = (word))
 
     // r4 = fractional row, r5 = byte offset of the current row.
@@ -292,11 +304,10 @@ static void build_exposure_code(const uint32_t *fragment)
     EMIT(reg_op(subtract, 4, 4, 6));
     EMIT(UINT64_C(0x3848000000570505)); // SHL r5, r5, 5 (32 bytes per row)
 
-    // Lift the midtones, then roll off the highlights with the monotonic
+    // Preserve midtones, then roll off the highlights with the monotonic
     // curve knee + excess / (1 + strength * excess).
     EMIT(reg_op(maximum, 8, 0, 1));
     EMIT(reg_op(maximum, 8, 8, 2));
-    EMIT(constant_op(multiply_constant, 8, 8, PARAMS + offsetof(ExposureCurve, midtone_gain)));
     EMIT(constant_op(UINT64_C(0x4C60178000070000), 8, 8, PARAMS + 8));
     EMIT(constant_op(UINT64_C(0x4C58200000070000), 9, 8, PARAMS + 8));
     EMIT(UINT64_C(0x0103F8000007F00A)); // MOV32I r10, 1.0
@@ -306,14 +317,13 @@ static void build_exposure_code(const uint32_t *fragment)
     EMIT(constant_op(add, 9, 9, PARAMS + 8));
     EMIT(UINT64_C(0x5080000000470808)); // MUFU.RCP r8
     EMIT(reg_op(multiply, 8, 8, 9));
-    EMIT(constant_op(multiply_constant, 8, 8, PARAMS + offsetof(ExposureCurve, midtone_gain)));
 
     // Undo the screen-space layers per RGB channel.
     for (unsigned c = 0; c < 3; c++) {
         EMIT(reg_op(multiply, c, c, 8));
         for (unsigned part = 0; part < 2; part++) {
             unsigned offset = PARAMS + offsetof(ExposureCurve, rows) + 4 * (c + 4 * part);
-            const uint64_t load = UINT64_C(0xEF94004000070500); // LDC c[4][r5 + offset]
+            const uint64_t load = UINT64_C(0xEF9400A000070500); // LDC c[10][r5 + offset]
             EMIT(load | ((uint64_t)offset << 20) | 6);
             EMIT(load | ((uint64_t)(offset + sizeof(ColorRow)) << 20) | 7);
             EMIT(reg_op(subtract, 7, 7, 6));
@@ -341,7 +351,7 @@ static void build_exposure_code(const uint32_t *fragment)
     for (unsigned c = 0; c < 3; c++) {
         unsigned row = PARAMS + offsetof(ExposureCurve, grade_inverse) + 16 * c;
         unsigned dst = 4 + c;
-        EMIT(constant_op(UINT64_C(0x4C98000000070000), dst, 0, row + 12)); // MOV from c[4]
+        EMIT(constant_op(UINT64_C(0x4C98000000070000), dst, 0, row + 12));
         for (unsigned i = 0; i < 3; i++)
             EMIT(constant_op(UINT64_C(0x49A0000000070000) | ((uint64_t)dst << 39), dst, i, row + 4 * i));
     }
@@ -362,8 +372,12 @@ static void build_exposure_code(const uint32_t *fragment)
         EMIT(reg_op(multiply, c, 4 + c, 7));
     EMIT(UINT64_C(0xE30000000007000F));
     EMIT(UINT64_C(0xE2400FFFFF07000F));
-    for (unsigned i = FIRST_EXIT / 3; 16 + 4 * i < instruction_word(pc); i++)
+    if (instruction_word(pc) * 8 > CORRECTED_CONSTANT_OFFSET)
+        return 0;
+    for (unsigned i = first_exit / 3; 16 + 4 * i < instruction_word(pc); i++)
         exposure_code[16 + 4 * i] = UINT64_C(0x001F8000FC0007E0);
+    exposure_control[0x700 / 4] = CORRECTED_CONSTANT_OFFSET;
+    return 1;
 #undef EMIT
 }
 
@@ -443,12 +457,15 @@ static void prepare_exposure_programs(void)
             effect_programs[effect_count].program = (uintptr_t)(original + 2);
             effect_programs[effect_count++].effect = effect;
         }
-        if (program_count == EXPOSURE_PROGRAMS || !stock_base_color(fragment) ||
-            !fragment[24] || ((const uint32_t *)(uintptr_t)fragment[24])[0x700 / 4] != STOCK_CONSTANT_OFFSET)
+        unsigned layout = effect == FLAT_BLEND_COLOR ? 1 : effect == FLAT_BLEND_SHADOW_COLOR ? 2 : 0;
+        if (program_count == EXPOSURE_PROGRAMS || (!layout && !stock_base_color(fragment)) ||
+            !fragment[24] || (!layout && ((const uint32_t *)(uintptr_t)fragment[24])[0x700 / 4] != STOCK_CONSTANT_OFFSET))
             continue;
-        if (!program_count)
-            build_exposure_code(fragment);
-        uint64_t stages[4] = {vertex[22], vertex[24], (uintptr_t)exposure_code, (uintptr_t)exposure_control};
+        ExposureShader *shader = &exposure_shaders[layout];
+        if (shader->control[0x700 / 4] != CORRECTED_CONSTANT_OFFSET && !build_exposure_code(fragment, layout))
+            continue;
+        uint64_t stages[4] = {vertex[22], vertex[24], (uintptr_t)shader->code, (uintptr_t)shader->control};
+        exposure_layout[program_count] = layout;
         uintptr_t replacement = (uintptr_t)exposure_programs[program_count];
         if (game_init_program(replacement, graphics[36]) && game_set_shaders(replacement, 2, stages))
             original_programs[program_count++] = (uintptr_t)(original + 2);
@@ -654,6 +671,8 @@ static void register_image(uintptr_t pool, unsigned index, uintptr_t texture, ui
 static void bind_uniform(uintptr_t command, int stage, int index, uint64_t address, unsigned size)
 {
     RenderState *s = state_for(command);
+    if (s && stage == 1 && index == CURVE_BINDING)
+        s->curve_binding = range_from(address, size);
     if (s && stage == 1 && index == FLAT_MATERIAL_BINDING)
         s->flat_material = range_from(address, size);
     if (s && stage == 1 && index >= 0 && index < (int)(sizeof(s->uniforms) / sizeof(s->uniforms[0])))
@@ -936,48 +955,65 @@ static int is_alpha_depth(const RenderState *s)
         (texture_flags(s) & TWO_SIDED_OWNERS) && program_effect(s->program) == ALPHA_DEPTH;
 }
 
-static BufferRange bind_exposure(uintptr_t command, const RenderState *s)
+// Only replace the three original game programs. A Toon replacement already
+// encodes the scene curve and must never be processed a second time.
+static unsigned flat_blend_variant(const RenderState *s);
+static int bind_exposure(uintptr_t command, const RenderState *s)
 {
-    if (!s || !program_count || !has_correction || scene_id() != active_scene ||
-        !s->depth[0] || s->height < 180 || s->width < 320 || !(texture_flags(s) & (TWO_SIDED_OWNERS | PALICO_ALBEDO)))
-        return (BufferRange){0, 0};
-    BufferRange scene = s->uniforms[0], material = s->uniforms[1];
-    if (scene.size < 16 || material.size < 64 || material.size > MATERIAL_BYTES)
-        return (BufferRange){0, 0};
-    const uint32_t *environment = (const uint32_t *)scene.data;
-    const uint32_t *c = (const uint32_t *)material.data;
-    if (environment[0] != 0x3F000000 || environment[1] != 0x40000000 ||
-        c[8] != 0x3F800000 || c[9] != 0x3F800000 || c[10] != 0x3F800000 ||
-        c[12] != 0x3F800000 || c[13] != 0x3F800000 || c[14] != 0x3F800000 ||
-        c[15] != 0x3F800000)
-        return (BufferRange){0, 0};
-
+    if (!s || !program_count || !has_correction || !active_scene || scene_id() != active_scene ||
+        !s->depth[0] || s->height < 180 || s->width < 320 || s->color_targets != 1)
+        return 0;
+    unsigned flags = texture_flags(s);
+    if (!((flags | flags_for_slot(s->secondary_color_slot)) & (TWO_SIDED_OWNERS | PALICO_ALBEDO)))
+        return 0;
     unsigned program = exposure_index(s->program);
     if (program == program_count)
-        return (BufferRange){0, 0};
+        return 0;
+    unsigned layout = exposure_layout[program];
+    BufferRange scene = s->uniforms[0], material = s->uniforms[1];
+    if (scene.size < 16)
+        return 0;
+    const uint32_t *environment = (const uint32_t *)scene.data;
+    if (environment[0] != 0x3F000000 || environment[1] != 0x40000000)
+        return 0;
+    if (layout) {
+        if (layout != (unsigned)flat_blend_variant(s) || s->channel_mask != 15)
+            return 0;
+        if (layout == 2)
+            flags = flags_for_slot(s->secondary_color_slot);
+    } else {
+        if (material.size < 64 || material.size > MATERIAL_BYTES)
+            return 0;
+        const uint32_t *c = (const uint32_t *)material.data;
+        if (c[8] != 0x3F800000 || c[9] != 0x3F800000 || c[10] != 0x3F800000 ||
+            c[12] != 0x3F800000 || c[13] != 0x3F800000 || c[14] != 0x3F800000 || c[15] != 0x3F800000)
+            return 0;
+    }
+    unsigned owner = flags & (TWO_SIDED_OWNERS | PALICO_ALBEDO);
+    if (!owner)
+        return 0;
     game_bind_program(command, (uintptr_t)exposure_programs[program], s->program_stages);
     uint32_t *copy = scratch[scratch_index++ & (SCRATCH_COUNT - 1)];
-    for (unsigned i = 0; i < material.size / 4; i++)
-        copy[i] = c[i];
-    _Static_assert(sizeof(ExposureCurve) + 64 <= UNIFORM_BYTES, "curve fits in CB4");
+    _Static_assert(sizeof(ExposureCurve) <= UNIFORM_BYTES, "curve fits in CB10");
     const uint32_t *words = (const uint32_t *)&curve;
     for (unsigned i = 0; i < sizeof(curve) / 4; i++)
-        copy[16 + i] = words[i];
-    ((float *)copy)[16] = 1.0f / (float)s->height;
-    game_uniform(command, 1, 1, (uintptr_t)copy, UNIFORM_BYTES);
-    unsigned owner = texture_flags(s) & (TWO_SIDED_OWNERS | PALICO_ALBEDO);
-    if (!(logged_draw & owner)) {
+        copy[i] = words[i];
+    ((float *)copy)[0] = 1.0f / (float)s->height;
+    game_uniform(command, 1, CURVE_BINDING, (uintptr_t)copy, UNIFORM_BYTES);
+    static unsigned logged_layouts;
+    if (!(logged_draw & owner) || !(logged_layouts & (1u << layout))) {
         logged_draw |= owner;
-        forge_log_trace("[Character Render Fix] Applied the scene curve to a %s draw",
-                        owner_name(owner));
+        logged_layouts |= 1u << layout;
+        forge_log_trace("[Character Render Fix] Applied the scene curve to a %s draw (layout %u)",
+                        owner_name(owner), layout);
     }
-    return material;
+    return 1;
 }
 
-static void restore_exposure(const RenderState *s, BufferRange original)
+static void restore_exposure(const RenderState *s, int changed)
 {
-    if (original.data) {
-        game_uniform(s->command, 1, 1, (uintptr_t)original.data, original.size);
+    if (changed) {
+        game_uniform(s->command, 1, CURVE_BINDING, (uintptr_t)s->curve_binding.data, s->curve_binding.size);
         game_bind_program(s->command, s->program, s->program_stages);
     }
 }
@@ -1101,7 +1137,7 @@ static int is_hunter_draw(const RenderState *s, int mode, int type, int count,
 {
     if (!s || !s->depth[0] || !s->vertices[0].data)
         return 0;
-    if (s->color_targets == 1 && s->channel_mask == 15 && (texture_flags(s) & TWO_SIDED_OWNERS) &&
+    if (!s->color_blend && s->color_targets == 1 && s->channel_mask == 15 && (texture_flags(s) & TWO_SIDED_OWNERS) &&
         exposure_index(s->program) < program_count) {
         if (hunter_draw_count[draw_frame] < HUNTER_DRAWS)
             hunter_draws[draw_frame][hunter_draw_count[draw_frame]++] = (HunterDraw){
@@ -1235,7 +1271,7 @@ static void elements(uintptr_t command, int mode, int type, int count, uint64_t 
     const RenderState *s = state_for(command);
     int cutout = bind_cutout(s, mode, type, count, address, 0);
     int caster = bind_alpha_shadow(s, mode, type, count, address, 0);
-    BufferRange original = caster ? (BufferRange){0, 0} : bind_exposure(command, s);
+    int original = caster ? 0 : bind_exposure(command, s);
     int hunter = is_hunter_draw(s, mode, type, count, address, 0);
     unsigned variant = flat_blend_variant(s);
     int two_sided = variant ? bind_translucent_sides(s, variant, count)
@@ -1262,7 +1298,7 @@ static void elements_base(uintptr_t command, int mode, int type, int count, uint
     const RenderState *s = state_for(command);
     int cutout = bind_cutout(s, mode, type, count, address, base_vertex);
     int caster = bind_alpha_shadow(s, mode, type, count, address, base_vertex);
-    BufferRange original = caster ? (BufferRange){0, 0} : bind_exposure(command, s);
+    int original = caster ? 0 : bind_exposure(command, s);
     int hunter = is_hunter_draw(s, mode, type, count, address, base_vertex);
     unsigned variant = flat_blend_variant(s);
     int two_sided = variant ? bind_translucent_sides(s, variant, count)
@@ -1295,11 +1331,13 @@ static void present(uintptr_t queue, uintptr_t window, int texture_index)
         // Reserve space for that light separately from the hunter's bloom.
         float cutoff = bloom_threshold >= 0.0f ? bloom_threshold : 0.75f;
         float ambient = clamp((0.55f - cutoff) / 0.45f, 0.0f, 1.0f);
-        float mapped_white = 0.50f * (0.95f - ambient * clamp(bloom, 0.0f, 0.15f));
-        const float shoulder_range = 0.055f;
-        curve.midtone_gain = grading_target ? 1.24f : 1.0f;
+        // The flat program already outputs half of the authored RGB. A 1.24
+        // boost cost about 35 gray levels at mid-gray before the original
+        // shoulder. Keep unit gain and a wider, scene-dependent shoulder.
+        float mapped_white = 0.50f * (0.935f - ambient * clamp(bloom, 0.0f, 0.15f));
+        const float shoulder_range = 0.10f;
         curve.shoulder_start = mapped_white - shoulder_range;
-        float excess = 0.50f * curve.midtone_gain - curve.shoulder_start;
+        float excess = 0.50f - curve.shoulder_start;
         curve.shoulder = grading_target ? 1.0f / shoulder_range - 1.0f / excess : 0.0f;
         curve.output_limit = grading_target ? 0.50f : 1.0f;
         // Approximate the blur's spread over a hunter. Invert peak + gain *
@@ -1405,7 +1443,7 @@ void forge_onInit(void)
     *(uintptr_t *)(main_text + offset) = (uintptr_t)(replacement);
     NVN_SLOTS(INSTALL)
 #undef INSTALL
-    forge_log_trace("[Character Render Fix] Material and scene hooks installed (v1.12)");
+    forge_log_trace("[Character Render Fix] Material and scene hooks installed (v2)");
 }
 
 
