@@ -61,6 +61,7 @@ enum {
     PALICO_ALBEDO = 8,
     WEAPON_ALBEDO = 16,
     TWO_SIDED_OWNERS = PLAYER_ALBEDO | WEAPON_ALBEDO,
+    DEPTH_LESS = 2,
     DEPTH_EQUAL = 3,
     DEPTH_LEQUAL = 4,
     CULL_BACK = 2,
@@ -1169,6 +1170,26 @@ static int bind_translucent_sides(const RenderState *s, unsigned variant, int co
     return 1;
 }
 
+static int bind_translucent_depth(const RenderState *s, unsigned variant)
+{
+    if (!variant || !s->depth_target || s->depth[2] != DEPTH_LEQUAL)
+        return 0;
+
+    // Thin layers can quantize to the same camera depth as their opaque
+    // cover at a distance. Keep the depth already drawn when the values tie.
+    uint8_t depth[8];
+    for (unsigned i = 0; i < sizeof(depth); i++)
+        depth[i] = s->depth[i];
+    depth[2] = DEPTH_LESS;
+    game_depth(s->command, depth);
+    static unsigned logged;
+    if (!(logged & variant)) {
+        logged |= variant;
+        forge_log_trace("[Character Render Fix] Preserved opaque depth on translucent depth ties (t%u)", variant - 1);
+    }
+    return 1;
+}
+
 static int bind_flat_blend(const RenderState *s, unsigned variant)
 {
     if (!variant || s->blend_destination != BLEND_ONE)
@@ -1221,6 +1242,7 @@ static void elements(uintptr_t command, int mode, int type, int count, uint64_t 
         : bind_two_sided(s, hunter || cutout || caster || (s && is_alpha_depth(s)), count);
     int blended = bind_flat_blend(s, variant);
     int flat_shadow = bind_flat_shadow_weight(s, variant);
+    int translucent_depth = bind_translucent_depth(s, variant);
     game_elements(command, mode, type, count, address);
     if (flat_shadow)
         game_uniform(command, 1, FLAT_MATERIAL_BINDING, (uintptr_t)s->flat_material.data, s->flat_material.size);
@@ -1231,7 +1253,7 @@ static void elements(uintptr_t command, int mode, int type, int count, uint64_t 
         restore_alpha_shadow(s);
     if (two_sided)
         game_polygon(command, s->polygon);
-    if (cutout)
+    if (cutout || translucent_depth)
         game_depth(command, s->depth);
 }
 
@@ -1247,6 +1269,7 @@ static void elements_base(uintptr_t command, int mode, int type, int count, uint
         : bind_two_sided(s, hunter || cutout || caster || (s && is_alpha_depth(s)), count);
     int blended = bind_flat_blend(s, variant);
     int flat_shadow = bind_flat_shadow_weight(s, variant);
+    int translucent_depth = bind_translucent_depth(s, variant);
     game_elements_base(command, mode, type, count, address, base_vertex);
     if (flat_shadow)
         game_uniform(command, 1, FLAT_MATERIAL_BINDING, (uintptr_t)s->flat_material.data, s->flat_material.size);
@@ -1257,7 +1280,7 @@ static void elements_base(uintptr_t command, int mode, int type, int count, uint
         restore_alpha_shadow(s);
     if (two_sided)
         game_polygon(command, s->polygon);
-    if (cutout)
+    if (cutout || translucent_depth)
         game_depth(command, s->depth);
 }
 
@@ -1382,7 +1405,7 @@ void forge_onInit(void)
     *(uintptr_t *)(main_text + offset) = (uintptr_t)(replacement);
     NVN_SLOTS(INSTALL)
 #undef INSTALL
-    forge_log_trace("[Character Render Fix] Material and scene hooks installed (v1.10)");
+    forge_log_trace("[Character Render Fix] Material and scene hooks installed (v1.12)");
 }
 
 
